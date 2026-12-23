@@ -3,8 +3,13 @@ name: Download All APKs
 
 on:
   workflow_dispatch:
+
   release:
     types: [published]
+
+  push:
+    paths:
+      - '.github/workflows/download-all-apks.yml'
 
 permissions:
   contents: read
@@ -24,13 +29,15 @@ jobs:
 
           mkdir -p all-apks
 
+          echo "Fetching all published release tags..."
+
           gh api --paginate "repos/$REPO/releases" \
             --jq '.[].tag_name' > release-tags.txt
 
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
 
-            echo "Checking release: $tag"
+            echo "Downloading APKs from release: $tag"
 
             mkdir -p "all-apks/$tag"
 
@@ -38,22 +45,27 @@ jobs:
               --repo "$REPO" \
               --pattern "*.apk" \
               --dir "all-apks/$tag" || true
+
           done < release-tags.txt
 
           APK_COUNT=$(find all-apks -type f -iname "*.apk" | wc -l)
 
-          echo "Total APKs downloaded: $APK_COUNT"
+          echo "================================"
+          echo "Total APK files downloaded: $APK_COUNT"
+          echo "================================"
 
           if [ "$APK_COUNT" -eq 0 ]; then
-            echo "No APK files found."
+            echo "ERROR: No APK files were found."
             exit 1
           fi
 
           zip -r all-apks.zip all-apks
 
+          echo "ZIP created successfully."
+
           sha256sum all-apks.zip
 
-      - name: Upload all APKs
+      - name: Upload ZIP as GitHub Actions artifact
         uses: actions/upload-artifact@v4
         with:
           name: all-github-release-apks
