@@ -1,5 +1,4 @@
-
-name: Download All APKs
+name: Download All Release Assets - Split Transfer
 
 on:
   workflow_dispatch:
@@ -15,60 +14,302 @@ permissions:
   contents: read
 
 jobs:
-  download:
+  download-and-split:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
 
     steps:
-      - name: Download all APKs from all releases
+      - name: Download every asset from every published release
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
 
-          mkdir -p all-apks
+          mkdir -p all-release-assets
 
-          echo "Fetching all published release tags..."
+          echo "Reading all published releases and their asset counts..."
+          gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft == false) | [.tag_name, (.assets | length)] | @tsv' \
+            > release-list.tsv
 
-          gh api --paginate "repos/$REPO/releases" \
-            --jq '.[].tag_name' > release-tags.txt
-
-          while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-
-            echo "Downloading APKs from release: $tag"
-
-            mkdir -p "all-apks/$tag"
-
-            gh release download "$tag" \
-              --repo "$REPO" \
-              --pattern "*.apk" \
-              --dir "all-apks/$tag" || true
-
-          done < release-tags.txt
-
-          APK_COUNT=$(find all-apks -type f -iname "*.apk" | wc -l)
-
-          echo "================================"
-          echo "Total APK files downloaded: $APK_COUNT"
-          echo "================================"
-
-          if [ "$APK_COUNT" -eq 0 ]; then
-            echo "ERROR: No APK files were found."
+          if [[ ! -s release-list.tsv ]]; then
+            echo "ERROR: No published releases were found."
             exit 1
           fi
 
-          zip -r all-apks.zip all-apks
+          expected_total=0
+          release_index=0
 
-          echo "ZIP created successfully."
+          while IFS=$'\t' read -r tag expected_count; do
+            [[ -n "$tag" ]] || continue
+            release_index=$((release_index + 1))
+            expected_total=$((expected_total + expected_count))
 
-          sha256sum all-apks.zip
+            safe_tag="$(printf '%s' "$tag" | sed 's/[^A-Za-z0-9._-]/_/g')"
+            destination="all-release-assets/$(printf '%03d' "$release_index")-${safe_tag}"
+            mkdir -p "$destination"
 
-      - name: Upload ZIP as GitHub Actions artifact
+            echo "--------------------------------------------------"
+            echo "Release: $tag"
+            echo "Expected release assets: $expected_count"
+
+            if [[ "$expected_count" -eq 0 ]]; then
+              echo "No binary assets attached to this release; skipping."
+              continue
+            fi
+
+            # IMPORTANT: no --pattern is supplied, so GitHub CLI downloads
+            # every attached release asset, including APK, XAPK, APKS, OBB,
+            # ZIP and any other filename/extension.
+            gh release download "$tag" \
+              --repo "$REPO" \
+              --dir "$destination"
+
+            actual_count="$(find "$destination" -type f | wc -l | tr -d ' ')"
+            echo "Downloaded release assets: $actual_count"
+
+            if [[ "$actual_count" -ne "$expected_count" ]]; then
+              echo "ERROR: Asset count mismatch for release '$tag'."
+              echo "Expected $expected_count but downloaded $actual_count."
+              echo "Refusing to create an incomplete transfer archive."
+              exit 1
+            fi
+          done < release-list.tsv
+
+          actual_total="$(find all-release-assets -type f | wc -l | tr -d ' ')"
+          echo "=================================================="
+          echo "Expected total release assets: $expected_total"
+          echo "Downloaded total release assets: $actual_total"
+          echo "=================================================="
+
+          if [[ "$actual_total" -eq 0 || "$actual_total" -ne "$expected_total" ]]; then
+            echo "ERROR: Total release asset verification failed."
+            exit 1
+          fi
+
+          echo "Creating a ZIP without recompressing APK/XAPK binaries..."
+          zip -q -r -0 all-release-assets.zip all-release-assets
+
+          echo "Creating 100 MB transfer chunks..."
+          split -b 100M -d -a 4 all-release-assets.zip all-release-assets.part-
+
+          mkdir -p chunk-groups
+          part_index=0
+          for part in all-release-assets.part-*; do
+            [[ -f "$part" ]] || continue
+            group_index=$((part_index / 4))
+            group_dir="chunk-groups/$(printf '%03d' "$group_index")"
+            mkdir -p "$group_dir"
+            mv "$part" "$group_dir/"
+            part_index=$((part_index + 1))
+          done
+
+          if [[ "$part_index" -eq 0 ]]; then
+            echo "ERROR: No transfer chunks were created."
+            exit 1
+          fi
+
+          # There are 16 upload slots below, each holding up to four 100 MB
+          # chunks. This supports archives up to approximately 6.4 GB.
+          group_count=$(((part_index + 3) / 4))
+          if [[ "$group_count" -gt 16 ]]; then
+            echo "ERROR: Archive needs $group_count chunk groups, but this workflow has 16 upload slots."
+            echo "Increase the group upload steps before running with archives above about 6.4 GB."
+            exit 1
+          fi
+
+          {
+            echo "Repository: $REPO"
+            echo "Generated UTC: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "Published releases scanned: $release_index"
+            echo "Total release assets downloaded: $actual_total"
+            echo
+            echo "Downloaded files (relative path | bytes | SHA-256):"
+            while IFS= read -r -d '' file; do
+              size="$(stat -c '%s' "$file")"
+              digest="$(sha256sum "$file" | awk '{print $1}')"
+              printf '%s | %s | %s\n' "$file" "$size" "$digest"
+            done < <(find all-release-assets -type f -print0 | sort -z)
+          } > ASSET_MANIFEST.txt
+
+          sha256sum all-release-assets.zip > SHA256SUMS.txt
+          while IFS= read -r -d '' file; do
+            sha256sum "$file"
+          done < <(find chunk-groups -type f -print0 | sort -z) >> SHA256SUMS.txt
+
+          {
+            echo "## Release asset transfer"
+            echo
+            echo "- Published releases scanned: **$release_index**"
+            echo "- Release assets downloaded and verified: **$actual_total**"
+            echo "- Transfer chunks: **$part_index** (100 MB maximum each)"
+            echo "- Chunk artifacts: **$group_count** (up to four chunks per artifact)"
+            echo "- Maximum configured archive capacity: approximately **6.4 GB**"
+            echo
+            echo "### Original release assets"
+            echo
+            echo '```text' 
+            cat ASSET_MANIFEST.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Transfer packaging completed successfully."
+          echo "Chunk count: $part_index"
+          echo "Artifact group count: $group_count"
+
+      - name: Upload asset manifest and checksums
         uses: actions/upload-artifact@v4
         with:
-          name: all-github-release-apks
-          path: all-apks.zip
+          name: release-assets-manifest
+          path: |
+            ASSET_MANIFEST.txt
+            SHA256SUMS.txt
           if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 000
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-000
+          path: chunk-groups/000/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 001
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-001
+          path: chunk-groups/001/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 002
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-002
+          path: chunk-groups/002/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 003
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-003
+          path: chunk-groups/003/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 004
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-004
+          path: chunk-groups/004/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 005
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-005
+          path: chunk-groups/005/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 006
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-006
+          path: chunk-groups/006/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 007
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-007
+          path: chunk-groups/007/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 008
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-008
+          path: chunk-groups/008/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 009
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-009
+          path: chunk-groups/009/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 010
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-010
+          path: chunk-groups/010/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 011
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-011
+          path: chunk-groups/011/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 012
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-012
+          path: chunk-groups/012/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 013
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-013
+          path: chunk-groups/013/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 014
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-014
+          path: chunk-groups/014/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload transfer chunk group 015
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-chunks-015
+          path: chunk-groups/015/
+          if-no-files-found: ignore
+          compression-level: 0
           retention-days: 7
