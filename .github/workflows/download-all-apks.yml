@@ -1,0 +1,62 @@
+
+name: Download All APKs
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all APKs from all releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p all-apks
+
+          gh api --paginate "repos/$REPO/releases" \
+            --jq '.[].tag_name' > release-tags.txt
+
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+
+            echo "Checking release: $tag"
+
+            mkdir -p "all-apks/$tag"
+
+            gh release download "$tag" \
+              --repo "$REPO" \
+              --pattern "*.apk" \
+              --dir "all-apks/$tag" || true
+          done < release-tags.txt
+
+          APK_COUNT=$(find all-apks -type f -iname "*.apk" | wc -l)
+
+          echo "Total APKs downloaded: $APK_COUNT"
+
+          if [ "$APK_COUNT" -eq 0 ]; then
+            echo "No APK files found."
+            exit 1
+          fi
+
+          zip -r all-apks.zip all-apks
+
+          sha256sum all-apks.zip
+
+      - name: Upload all APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: all-github-release-apks
+          path: all-apks.zip
+          if-no-files-found: error
+          retention-days: 7
